@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -72,6 +73,14 @@ public class UniversalisClientV2 : IDisposable {
     // Lookups that still failed after the retry because the connection dropped; reset by any lookup that completes.
     private int consecutiveDroppedConnections;
 
+    // Worlds Universalis serves (/api/v2/worlds), asked once per load the first time a v3 fallback runs, so the
+    // overview goes straight to the live worlds instead of first probing every world in the sheet. null result =
+    // could not ask; then the per-world probing below still applies, and the list is asked again after a while.
+    private readonly object knownWorldsGate = new();
+    private Task<HashSet<uint>?>? knownWorlds;
+    private DateTime knownWorldsRetryAt;
+    private static readonly TimeSpan KnownWorldsRetryDelay = TimeSpan.FromMinutes(10);
+
     internal UniversalisClientV2(UniversalisStats stats, TcUniversalisHubClient hub) {
         this.stats = stats;
         this.hub = hub;
@@ -128,7 +137,8 @@ public class UniversalisClientV2 : IDisposable {
             // Still transient after the retry: server-side/rate-limit issue, not something the user can act on.
             Service.PluginLog.Warning("Universalis is having issues (HTTP {0}) while fetching itemIds {1}.", ex.StatusCode, itemId);
             RecordFailure();
-            hub.Report(ex.StatusCode == HttpStatusCode.TooManyRequests ? TcUniversalisHubClient.OutcomeRateLimited : TcUniversalisHubClient.OutcomeTransient, 0);
+            hub.Report(ex.StatusCode == HttpStatusCode.TooManyRequests ? TcUniversalisHubClient.OutcomeRateLimited : TcUniversalisHubClient.OutcomeTransient,
+                UniversalisRetry.RetryAfterSeconds(ex));
             return null;
         } catch (HttpRequestException ex) when (UniversalisRetry.IsConnectionDropped(ex)) {
             // Network-level and outside the user's control; one line, the stack adds nothing.
@@ -156,14 +166,22 @@ public class UniversalisClientV2 : IDisposable {
         }
 
         stats.AggregatedRequest(itemId.Count);
-        using var result =
-            await httpClient.GetAsync($"https://universalis.app/api/v2/aggregated/{homeWorldId}/{string.Join(',', itemId.Select(i => i.ToString()))}",
-                cancellationToken);
+        var sentAt = Stopwatch.GetTimestamp();
+        HttpResponseMessage response;
+        try {
+            response = await httpClient.GetAsync(
+                $"https://universalis.app/api/v2/aggregated/{homeWorldId}/{string.Join(',', itemId.Select(i => i.ToString()))}", cancellationToken);
+        } finally {
+            stats.RequestTook(Stopwatch.GetElapsedTime(sentAt), overview: false);
+        }
+
+        using var result = response;
 
         // 400 is not a failure here - see the else branch below. Every other non-OK status still
         // throws with its StatusCode attached so the caller's transient/permanent grading applies.
         if (result.StatusCode != HttpStatusCode.OK && result.StatusCode != HttpStatusCode.BadRequest) {
-            throw new HttpRequestException("Invalid status code " + result.StatusCode, null, result.StatusCode);
+            throw new UniversalisStatusException("Invalid status code " + result.StatusCode, result.StatusCode,
+                UniversalisRetry.ReadRetryAfter(result, DateTimeOffset.UtcNow));
         }
 
         var items = new Dictionary<uint, MarketBoardData>();
@@ -220,6 +238,7 @@ public class UniversalisClientV2 : IDisposable {
                     } catch (Exception ex) when (!cancellationToken.IsCancellationRequested) {
                         // One item failing must not sink the rest of the batch; the user can re-hover to retry.
                         RecordFailure();
+                        ReportOverviewFailure(ex);
                         return (ItemId: unresolvedItem, Data: (MarketBoardData?)null, Error: ex);
                     }
                 }));
@@ -250,10 +269,16 @@ public class UniversalisClientV2 : IDisposable {
         if (!WorldLookup.TryGetValue(homeWorldId, out var homeWorld))
             return null;
 
+        // A list that shares no world with this data center says nothing about it: ignore it.
+        var served = await GetKnownWorldsAsync();
+        if (served != null && !WorldLookup.Any(w => w.Value.DcName == homeWorld.DcName && served.Contains(w.Key)))
+            served = null;
+        bool Usable(uint worldId) => !UnrecognizedWorldIds.ContainsKey(worldId) && (served == null || served.Contains(worldId));
+
         // Keep the fallback bounded to the current data center; on the Traditional Chinese service
         // that data center is also the whole region, so nothing is lost by not widening it.
         var worldIds = WorldLookup
-            .Where(w => w.Value.DcName == homeWorld.DcName && !UnrecognizedWorldIds.ContainsKey(w.Key))
+            .Where(w => w.Value.DcName == homeWorld.DcName && Usable(w.Key))
             .Select(w => w.Key)
             .OrderBy(w => w)
             .ToArray();
@@ -264,12 +289,12 @@ public class UniversalisClientV2 : IDisposable {
         // does; elsewhere it does not, and the region scope must then be reported as "no data" rather
         // than silently equated to the single data center we asked about.
         var regionWorldIds = WorldLookup
-            .Where(w => w.Value.Region == homeWorld.Region && !UnrecognizedWorldIds.ContainsKey(w.Key))
+            .Where(w => w.Value.Region == homeWorld.Region && Usable(w.Key))
             .Select(w => w.Key)
             .ToHashSet();
         var dcCoversRegion = regionWorldIds.SetEquals(worldIds);
 
-        var (statusCode, overview) = await RequestMarketBoardOverview(worldIds, itemId, cancellationToken);
+        var (statusCode, overview, retryAfter) = await RequestMarketBoardOverview(worldIds, itemId, cancellationToken);
         if (statusCode == HttpStatusCode.NotFound) {
             // V3 normally returns 200 with empty arrays for an item nobody has listed. A 404 instead
             // means one of the supplied world IDs was not recognised. Retry each world on its own so a
@@ -282,7 +307,7 @@ public class UniversalisClientV2 : IDisposable {
             foreach (var batch in worldIds.Chunk(OverviewConcurrency)) {
                 var worldResults = await Task.WhenAll(batch.Select(async worldId => {
                     var response = await RequestMarketBoardOverview([worldId], itemId, cancellationToken);
-                    return (WorldId: worldId, response.StatusCode, response.Overview);
+                    return (WorldId: worldId, response.StatusCode, response.Overview, response.RetryAfter);
                 }));
 
                 foreach (var worldResult in worldResults) {
@@ -299,8 +324,8 @@ public class UniversalisClientV2 : IDisposable {
                                 worldResult.WorldId,
                                 WorldLookup.TryGetValue(worldResult.WorldId, out var unknownWorld) ? unknownWorld.Name : "?");
                     } else {
-                        throw new HttpRequestException(
-                            "Invalid fallback status code " + worldResult.StatusCode, null, worldResult.StatusCode);
+                        throw new UniversalisStatusException(
+                            "Invalid fallback status code " + worldResult.StatusCode, worldResult.StatusCode, worldResult.RetryAfter);
                     }
                 }
             }
@@ -314,23 +339,68 @@ public class UniversalisClientV2 : IDisposable {
         }
 
         if (statusCode != HttpStatusCode.OK)
-            throw new HttpRequestException("Invalid fallback status code " + statusCode, null, statusCode);
+            throw new UniversalisStatusException("Invalid fallback status code " + statusCode, statusCode, retryAfter);
 
         return overview?.ToMarketBoardData(homeWorldId, worldIds, true, dcCoversRegion);
     }
 
-    private async Task<(HttpStatusCode StatusCode, MarketOverview? Overview)> RequestMarketBoardOverview(
+    private async Task<(HttpStatusCode StatusCode, MarketOverview? Overview, TimeSpan? RetryAfter)> RequestMarketBoardOverview(
         IReadOnlyCollection<uint> worldIds, uint itemId, CancellationToken cancellationToken) {
         var requestUri = $"https://universalis.app/api/v3/market/overview/{string.Join(',', worldIds)}/{itemId}";
         using var result = await GetOverviewWithRetry(requestUri, cancellationToken);
         // Unlike the aggregated path this deliberately does not throw on a non-OK status: the caller
         // grades 404 (unknown world) separately from other failures.
         if (result.StatusCode != HttpStatusCode.OK)
-            return (result.StatusCode, null);
+            return (result.StatusCode, null, UniversalisRetry.ReadRetryAfter(result, DateTimeOffset.UtcNow));
 
         await using var responseStream = await result.Content.ReadAsStreamAsync(cancellationToken);
         var overview = await JsonSerializer.DeserializeAsync<MarketOverview>(responseStream, cancellationToken: cancellationToken);
-        return (result.StatusCode, overview);
+        return (result.StatusCode, overview, null);
+    }
+
+    /// <summary>
+    /// v3 failures feed TCToolbox's shared health the same way aggregated ones do. A 404 (unknown world)
+    /// is about the world list, not about Universalis being unwell, so it is not reported.
+    /// </summary>
+    private void ReportOverviewFailure(Exception ex) {
+        if (ex is HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } rateLimited)
+            hub.Report(TcUniversalisHubClient.OutcomeRateLimited, UniversalisRetry.RetryAfterSeconds(rateLimited));
+        else if (ex is HttpRequestException http && (UniversalisRetry.IsTransient(http.StatusCode) || UniversalisRetry.IsConnectionDropped(http)))
+            hub.Report(TcUniversalisHubClient.OutcomeTransient, UniversalisRetry.RetryAfterSeconds(http));
+        else if (ex is TaskCanceledException or TimeoutException)
+            hub.Report(TcUniversalisHubClient.OutcomeTransient, 0);
+    }
+
+    private Task<HashSet<uint>?> GetKnownWorldsAsync() {
+        lock (knownWorldsGate) {
+            if (knownWorlds is { } asked && !(asked.IsCompleted && asked.Result == null && DateTime.Now >= knownWorldsRetryAt))
+                return asked;
+            return knownWorlds = AskKnownWorldsAsync();
+        }
+    }
+
+    // Not tied to any one lookup's token: the answer is shared by every lookup of this load.
+    private async Task<HashSet<uint>?> AskKnownWorldsAsync() {
+        try {
+            stats.OverviewRequest();
+            using var result = await httpClient.GetAsync("https://universalis.app/api/v2/worlds", CancellationToken.None).ConfigureAwait(false);
+            if (result.StatusCode == HttpStatusCode.OK) {
+                await using var stream = await result.Content.ReadAsStreamAsync().ConfigureAwait(false);
+                var worlds = await JsonSerializer.DeserializeAsync<List<UniversalisWorld>>(stream).ConfigureAwait(false);
+                var ids = worlds?.Where(w => w.id != 0).Select(w => w.id).ToHashSet();
+                if (ids is { Count: > 0 }) {
+                    Service.PluginLog.Information($"[PriceInsight] Universalis 目前服務 {ids.Count} 個世界；v3 備援查價只問這些世界，不再逐一試資料中心裡的每個世界");
+                    return ids;
+                }
+            }
+
+            Service.PluginLog.Information($"[PriceInsight] 問不到 Universalis 的世界清單（HTTP {(int)result.StatusCode}），v3 備援照舊逐一試世界；{KnownWorldsRetryDelay.TotalMinutes:F0} 分鐘後再問");
+        } catch (Exception e) {
+            Service.PluginLog.Information($"[PriceInsight] 問不到 Universalis 的世界清單（{e.GetType().Name}），v3 備援照舊逐一試世界；{KnownWorldsRetryDelay.TotalMinutes:F0} 分鐘後再問");
+        }
+
+        knownWorldsRetryAt = DateTime.Now + KnownWorldsRetryDelay;
+        return null;
     }
 
     /// <remarks>
@@ -341,6 +411,7 @@ public class UniversalisClientV2 : IDisposable {
     private async Task<HttpResponseMessage> GetOverviewWithRetry(string requestUri, CancellationToken cancellationToken) {
         // The slot is held per request, never across a nested call, so the 404 per-world path cannot deadlock.
         await overviewSlots.WaitAsync(cancellationToken);
+        var sentAt = Stopwatch.GetTimestamp();
         try {
             stats.OverviewRequest();
             return await UniversalisRetry.GetAsync(httpClient, requestUri, (statusCode, ex) => {
@@ -351,6 +422,7 @@ public class UniversalisClientV2 : IDisposable {
                     Service.PluginLog.Information("Universalis connection dropped ({0}) for {1}, retrying once.", DescribeDrop(ex), requestUri);
             }, cancellationToken);
         } finally {
+            stats.RequestTook(Stopwatch.GetElapsedTime(sentAt), overview: true);
             overviewSlots.Release();
         }
     }
@@ -545,6 +617,11 @@ internal class MarketOverview {
             Time = timestamp > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(timestamp).LocalDateTime : null,
         };
     }
+}
+
+internal class UniversalisWorld {
+    public uint id { get; set; }
+    public string? name { get; set; }
 }
 
 internal class OverviewListing {

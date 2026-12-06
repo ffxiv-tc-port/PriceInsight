@@ -12,8 +12,34 @@ namespace PriceInsight;
 /// The single definition of "worth one more try" for Universalis requests. Kept free of Dalamud types so
 /// the retry policy can be exercised offline against a fake handler or a socket that resets.
 /// </summary>
+/// <summary>A non-OK Universalis status, with the server's Retry-After (already capped) when it sent one.</summary>
+internal sealed class UniversalisStatusException(string message, HttpStatusCode statusCode, TimeSpan? retryAfter)
+    : HttpRequestException(message, null, statusCode) {
+    public TimeSpan? RetryAfter { get; } = retryAfter;
+}
+
 internal static class UniversalisRetry {
     internal static readonly TimeSpan TransientStatusBackoff = TimeSpan.FromSeconds(2);
+
+    /// <summary>Longest Retry-After honoured; a larger value is cut to this so one batch cannot stall the queue for long.</summary>
+    internal static readonly TimeSpan MaxRetryAfter = TimeSpan.FromSeconds(60);
+
+    /// <summary>Retry-After as a delay from <paramref name="now"/>, clamped to [0, <see cref="MaxRetryAfter"/>]; null when absent.</summary>
+    public static TimeSpan? ReadRetryAfter(HttpResponseMessage response, DateTimeOffset now) {
+        var header = response.Headers.RetryAfter;
+        TimeSpan? delay = header?.Delta ?? (header?.Date is { } at ? at - now : null);
+        if (delay is not { } d)
+            return null;
+        return d < TimeSpan.Zero ? TimeSpan.Zero : d > MaxRetryAfter ? MaxRetryAfter : d;
+    }
+
+    /// <summary>Whole seconds for a health report (0 when absent).</summary>
+    public static int RetryAfterSeconds(Exception ex) =>
+        ex is UniversalisStatusException { RetryAfter: { } d } ? (int)Math.Ceiling(d.TotalSeconds) : 0;
+
+    // Never shorter than the fixed backoff: a 0 or tiny Retry-After must not turn into an instant retry.
+    private static TimeSpan RetryDelay(TimeSpan? retryAfter) =>
+        retryAfter is { } d && d > TransientStatusBackoff ? d : TransientStatusBackoff;
 
     /// <summary>
     /// Statuses worth a single retry: 408/429 plus anything 5xx. Anything else is either a success
@@ -57,7 +83,7 @@ internal static class UniversalisRetry {
             return await attempt();
         } catch (HttpRequestException ex) when (IsTransient(ex.StatusCode)) {
             onRetry(ex);
-            await Task.Delay(TransientStatusBackoff, cancellationToken);
+            await Task.Delay(RetryDelay((ex as UniversalisStatusException)?.RetryAfter), cancellationToken);
         } catch (HttpRequestException ex) when (IsConnectionDropped(ex)) {
             onRetry(ex);
         }
@@ -84,8 +110,9 @@ internal static class UniversalisRetry {
             return result;
 
         onRetry(result.StatusCode, null);
+        var delay = RetryDelay(ReadRetryAfter(result, DateTimeOffset.UtcNow));
         result.Dispose();
-        await Task.Delay(TransientStatusBackoff, cancellationToken);
+        await Task.Delay(delay, cancellationToken);
         return await httpClient.GetAsync(requestUri, cancellationToken);
     }
 }

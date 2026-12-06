@@ -271,6 +271,11 @@ internal sealed class UniversalisStats {
     private int aggregatedRequests, overviewRequests, itemsRequested, failures;
     private int hoverCacheHits, prefetchCacheHits, cooldownSkips, breakerOpens, multiModeSkips, hubPublished, prefetchDeferrals;
     private int sentRepeat, sentFirst;
+    private int slowAggregated, slowOverview;
+    private long slowestMs;
+
+    /// <summary>單次請求（含下載本文）超過這個時間就記一筆；用來決定 HttpClient 逾時該設多短。</summary>
+    public static readonly TimeSpan SlowRequest = TimeSpan.FromSeconds(20);
     private readonly int[] sourceItems = new int[Enum.GetValues<FetchSource>().Length];
 
     public UniversalisStats(DateTime now) => windowStart = now;
@@ -297,10 +302,21 @@ internal sealed class UniversalisStats {
         Interlocked.Add(ref sentFirst, first);
     }
 
+    public void RequestTook(TimeSpan elapsed, bool overview) {
+        if (elapsed < SlowRequest)
+            return;
+        Interlocked.Increment(ref overview ? ref slowOverview : ref slowAggregated);
+        var ms = (long)elapsed.TotalMilliseconds;
+        long seen;
+        while ((seen = Interlocked.Read(ref slowestMs)) < ms && Interlocked.CompareExchange(ref slowestMs, ms, seen) != seen) {
+        }
+    }
+
     /// <summary>滿一小時（或 <paramref name="force"/>）就回傳彙總行並歸零；否則回 null。</summary>
     /// <remarks>新欄位只往行尾加：已有腳本照字樣解析前面那段。「滑鼠」件數含 Alt。</remarks>
     public string? TryFlush(DateTime now, bool force = false) {
-        int agg, ov, items, fail, hoverHit, prefetchHit, cooldown, opens, multi, published, deferred, repeat, first;
+        int agg, ov, items, fail, hoverHit, prefetchHit, cooldown, opens, multi, published, deferred, repeat, first, slowAgg, slowOv;
+        long slowest;
         int[] sources;
         TimeSpan elapsed;
         lock (flushGate) {
@@ -321,6 +337,9 @@ internal sealed class UniversalisStats {
             deferred = Interlocked.Exchange(ref prefetchDeferrals, 0);
             repeat = Interlocked.Exchange(ref sentRepeat, 0);
             first = Interlocked.Exchange(ref sentFirst, 0);
+            slowAgg = Interlocked.Exchange(ref slowAggregated, 0);
+            slowOv = Interlocked.Exchange(ref slowOverview, 0);
+            slowest = Interlocked.Exchange(ref slowestMs, 0);
             sources = new int[sourceItems.Length];
             for (var i = 0; i < sources.Length; i++)
                 sources[i] = Interlocked.Exchange(ref sourceItems[i], 0);
@@ -329,7 +348,7 @@ internal sealed class UniversalisStats {
         var anySource = false;
         foreach (var s in sources)
             anySource |= s != 0;
-        if (agg + ov + fail + hoverHit + prefetchHit + cooldown + opens + multi + published + deferred + repeat + first == 0 && !anySource)
+        if (agg + ov + fail + hoverHit + prefetchHit + cooldown + opens + multi + published + deferred + repeat + first + slowAgg + slowOv == 0 && !anySource)
             return null;
 
         var sb = new StringBuilder("[PriceInsight] Universalis ");
@@ -341,6 +360,7 @@ internal sealed class UniversalisStats {
         sb.Append($"、失敗 {fail}、失敗冷卻中略過 {cooldown} 件、連續失敗暫停 {opens} 次、因多角色模式跳過預取 {multi} 次");
         sb.Append($"、發布到 TCToolbox {published} 批、因 Universalis 不穩延後預取 {deferred} 次");
         sb.Append($"、其中 Alt 重整排入 {sources[(int)FetchSource.Alt]} 件、送出時這次載入已查過 {repeat} 件／首次 {first} 件");
+        sb.Append($"、單次請求 {SlowRequest.TotalSeconds:F0} 秒以上 aggregated {slowAgg} 次／v3 {slowOv} 次（最慢 {slowest / 1000} 秒）");
         return sb.ToString();
     }
 }
