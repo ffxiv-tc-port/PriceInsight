@@ -50,6 +50,12 @@ public class Hooks : IDisposable {
 
     private unsafe byte AgentItemDetailOnItemHoveredDetour(void* a1, void* a2, void* a3, void* a4, uint a5, uint a6, int* a7) {
         var ret = agentItemDetailOnItemHovered!.OriginalDisposeSafe(a1, a2, a3, a4, a5, a6, a7);
+        // try/catch cannot stop an access violation, so a null a7 is checked, not caught. This does not
+        // prove the signature still hits the right function; that is a patch-day check.
+        if (a7 == null) {
+            plugin.ItemPriceTooltip.LastItemQuantity = null;
+            return ret;
+        }
         try {
             plugin.ItemPriceTooltip.LastItemQuantity = a7[5];
         } catch (Exception e) {

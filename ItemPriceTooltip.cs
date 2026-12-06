@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Numerics;
+using System.Threading;
 using Dalamud.Game.ClientState.Keys;
 using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Game.Text.SeStringHandling.Payloads;
@@ -72,6 +73,17 @@ public class ItemPriceTooltip(PriceInsightPlugin plugin) : IDisposable {
         return prevSiblingNode != null;
     }
 
+    // ItemDetail.uld node ids this file depends on (2 = insert point, 44 = text style source). A game update
+    // can renumber them; the price line then silently disappears, so say so once per load.
+    private const uint InsertNodeId = 2;
+    private const uint StyleNodeId = 44;
+    private static int insertNodeMissingLogged, styleNodeMissingLogged;
+
+    private static void WarnNodeMissingOnce(ref int logged, uint nodeId) {
+        if (Interlocked.Exchange(ref logged, 1) == 0)
+            Service.PluginLog.Warning($"[PriceInsight] 道具提示視窗找不到節點 {nodeId}（遊戲改版後可能改了編號，需要更新）：價格行暫時不會顯示");
+    }
+
     public static unsafe void RestoreToNormal(AtkUnitBase* itemTooltip) {
         if (itemTooltip == null || itemTooltip->UldManager.NodeList == null)
             return;
@@ -80,9 +92,11 @@ public class ItemPriceTooltip(PriceInsightPlugin plugin) : IDisposable {
             if (n == null || n->NodeId != NodeId || !n->IsVisible())
                 continue;
             n->ToggleVisibility(false);
-            var insertNode = itemTooltip->GetNodeById(2);
-            if (insertNode == null)
+            var insertNode = itemTooltip->GetNodeById(InsertNodeId);
+            if (insertNode == null) {
+                WarnNodeMissingOnce(ref insertNodeMissingLogged, InsertNodeId);
                 return;
+            }
             if (!TryGetWindowHeightNodes(itemTooltip, out var windowNode, out var rootNode, out var prevSiblingNode))
                 return;
             windowNode->AtkResNode.SetHeight((ushort)(windowNode->AtkResNode.Height - n->Height - 4));
@@ -135,13 +149,17 @@ public class ItemPriceTooltip(PriceInsightPlugin plugin) : IDisposable {
             break;
         }
 
-        var insertNode = itemTooltip->GetNodeById(2);
-        if (insertNode == null)
+        var insertNode = itemTooltip->GetNodeById(InsertNodeId);
+        if (insertNode == null) {
+            WarnNodeMissingOnce(ref insertNodeMissingLogged, InsertNodeId);
             return;
+        }
         if (priceNode == null) {
-            var baseNode = itemTooltip->GetTextNodeById(44);
-            if (baseNode == null)
+            var baseNode = itemTooltip->GetTextNodeById(StyleNodeId);
+            if (baseNode == null) {
+                WarnNodeMissingOnce(ref styleNodeMissingLogged, StyleNodeId);
                 return;
+            }
             priceNode = IMemorySpace.GetUISpace()->Create<AtkTextNode>();
             priceNode->AtkResNode.Type = NodeType.Text;
             priceNode->AtkResNode.NodeId = NodeId;

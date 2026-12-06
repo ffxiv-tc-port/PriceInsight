@@ -16,8 +16,28 @@ namespace PriceInsight;
 
 public class UniversalisClientV2 : IDisposable {
     private static readonly Dictionary<uint, string> Regions = new() { { 1, "Japan" }, { 2, "North-America" }, { 3, "Europe" }, { 4, "Oceania" } };
-    internal static readonly Dictionary<uint, (string Name, string DcName, string Region)> WorldLookup = Service.DataManager.GetExcelSheet<World>()
-        .ToDictionary(w => w.RowId, w => (w.Name.ExtractText(), w.DataCenter.Value.Name.ExtractText(), GetRegionName(w)));
+    // Built on first use, not in a static initializer: a row whose DataCenter does not resolve (World
+    // layout shifted by a game update) must cost that one world, not fail the whole type and the plugin load.
+    private static Dictionary<uint, (string Name, string DcName, string Region)>? worldLookup;
+
+    internal static Dictionary<uint, (string Name, string DcName, string Region)> WorldLookup =>
+        LazyInitializer.EnsureInitialized(ref worldLookup, BuildWorldLookup);
+
+    private static Dictionary<uint, (string Name, string DcName, string Region)> BuildWorldLookup() {
+        var lookup = new Dictionary<uint, (string Name, string DcName, string Region)>();
+        var skipped = new List<uint>();
+        foreach (var w in Service.DataManager.GetExcelSheet<World>()) {
+            if (w.DataCenter.ValueNullable is not { } dc) {
+                skipped.Add(w.RowId);
+                continue;
+            }
+            lookup[w.RowId] = (w.Name.ExtractText(), dc.Name.ExtractText(), GetRegionName(dc));
+        }
+
+        if (skipped.Count > 0)
+            Service.PluginLog.Warning($"[PriceInsight] 世界表有 {skipped.Count} 列的資料中心對不上（遊戲改版後欄位可能錯位），這些世界不查價：{string.Join(',', skipped.Take(20))}");
+        return lookup;
+    }
 
     // The World sheet still lists decommissioned and internal worlds, and Universalis answers for neither.
     // The sheet cannot tell them apart: on the Traditional Chinese service every world has IsPublic = false
@@ -361,13 +381,13 @@ public class UniversalisClientV2 : IDisposable {
     /// Chinese and Korean data centers all fall through to "unknown" and show up as such in the
     /// tooltip's region row. Map them by data center name instead.
     /// </remarks>
-    private static string GetRegionName(World world) {
-        var dcName = world.DataCenter.Value.Name.ExtractText();
+    private static string GetRegionName(WorldDCGroupType dc) {
+        var dcName = dc.Name.ExtractText();
         return dcName switch {
             "陸行鳥" => "繁中服",
             "陆行鸟" or "莫古力" or "猫小胖" or "豆豆柴" => "中国",
             "한국" => "한국",
-            _ => Regions.GetValueOrDefault(world.DataCenter.Value.Region) ?? "unknown",
+            _ => Regions.GetValueOrDefault(dc.Region) ?? "unknown",
         };
     }
 

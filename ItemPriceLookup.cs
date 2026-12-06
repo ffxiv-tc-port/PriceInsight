@@ -354,7 +354,9 @@ public class ItemPriceLookup : IDisposable {
             return null;
         if (live is { MinNq: null, MinHq: null, RecentNq: null, RecentHq: null })
             return null;
-        var (worldName, dcName, region) = UniversalisClientV2.WorldLookup[s.WorldId];
+        if (!UniversalisClientV2.WorldLookup.TryGetValue(s.WorldId, out var world))
+            return null;
+        var (worldName, dcName, region) = world;
         var empty = new Quality<Listing> { Nq = null, Hq = null };
         var emptyValue = new Quality<double?> { Nq = null, Hq = null };
         return new MarketBoardData {
