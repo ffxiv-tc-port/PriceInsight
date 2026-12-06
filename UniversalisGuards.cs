@@ -10,7 +10,7 @@ namespace PriceInsight;
 // 每個類別都可從任意執行緒呼叫。
 
 /// <summary>哪些情況觸發了查價；只用於每小時彙總。</summary>
-internal enum FetchSource { Login, Inventory, Saddlebag, Retainer, Hover }
+internal enum FetchSource { Login, Inventory, Saddlebag, Retainer, Hover, Alt }
 
 internal static class PrefetchPolicy {
     /// <summary>
@@ -211,6 +211,7 @@ internal sealed class UniversalisStats {
 
     private int aggregatedRequests, overviewRequests, itemsRequested, failures;
     private int hoverCacheHits, prefetchCacheHits, cooldownSkips, breakerOpens, multiModeSkips, hubPublished, prefetchDeferrals;
+    private int sentRepeat, sentFirst;
     private readonly int[] sourceItems = new int[Enum.GetValues<FetchSource>().Length];
 
     public UniversalisStats(DateTime now) => windowStart = now;
@@ -231,9 +232,16 @@ internal sealed class UniversalisStats {
     public void PrefetchDeferred() => Interlocked.Increment(ref prefetchDeferrals);
     public void Queued(FetchSource source, int items) => Interlocked.Add(ref sourceItems[(int)source], items);
 
+    /// <summary>一批送出時，這次載入內已經查過（<paramref name="repeat"/>）與第一次查（<paramref name="first"/>）的件數。</summary>
+    public void Sent(int repeat, int first) {
+        Interlocked.Add(ref sentRepeat, repeat);
+        Interlocked.Add(ref sentFirst, first);
+    }
+
     /// <summary>滿一小時（或 <paramref name="force"/>）就回傳彙總行並歸零；否則回 null。</summary>
+    /// <remarks>新欄位只往行尾加：已有腳本照字樣解析前面那段。「滑鼠」件數含 Alt。</remarks>
     public string? TryFlush(DateTime now, bool force = false) {
-        int agg, ov, items, fail, hoverHit, prefetchHit, cooldown, opens, multi, published, deferred;
+        int agg, ov, items, fail, hoverHit, prefetchHit, cooldown, opens, multi, published, deferred, repeat, first;
         int[] sources;
         TimeSpan elapsed;
         lock (flushGate) {
@@ -252,6 +260,8 @@ internal sealed class UniversalisStats {
             multi = Interlocked.Exchange(ref multiModeSkips, 0);
             published = Interlocked.Exchange(ref hubPublished, 0);
             deferred = Interlocked.Exchange(ref prefetchDeferrals, 0);
+            repeat = Interlocked.Exchange(ref sentRepeat, 0);
+            first = Interlocked.Exchange(ref sentFirst, 0);
             sources = new int[sourceItems.Length];
             for (var i = 0; i < sources.Length; i++)
                 sources[i] = Interlocked.Exchange(ref sourceItems[i], 0);
@@ -260,16 +270,18 @@ internal sealed class UniversalisStats {
         var anySource = false;
         foreach (var s in sources)
             anySource |= s != 0;
-        if (agg + ov + fail + hoverHit + prefetchHit + cooldown + opens + multi + published + deferred == 0 && !anySource)
+        if (agg + ov + fail + hoverHit + prefetchHit + cooldown + opens + multi + published + deferred + repeat + first == 0 && !anySource)
             return null;
 
         var sb = new StringBuilder("[PriceInsight] Universalis ");
         sb.Append(elapsed >= Interval ? "本小時" : $"近 {Math.Max(1, (int)elapsed.TotalMinutes)} 分");
         sb.Append($"：aggregated {agg} 次／v3 {ov} 次、道具 {items} 件、快取命中 滑鼠 {hoverHit}／預取 {prefetchHit} 件");
         sb.Append($"、觸發來源 登入 {sources[(int)FetchSource.Login]}／背包 {sources[(int)FetchSource.Inventory]}");
-        sb.Append($"／鞍囊 {sources[(int)FetchSource.Saddlebag]}／僱員 {sources[(int)FetchSource.Retainer]}／滑鼠 {sources[(int)FetchSource.Hover]} 件");
+        sb.Append($"／鞍囊 {sources[(int)FetchSource.Saddlebag]}／僱員 {sources[(int)FetchSource.Retainer]}");
+        sb.Append($"／滑鼠 {sources[(int)FetchSource.Hover] + sources[(int)FetchSource.Alt]} 件");
         sb.Append($"、失敗 {fail}、失敗冷卻中略過 {cooldown} 件、連續失敗暫停 {opens} 次、因多角色模式跳過預取 {multi} 次");
         sb.Append($"、發布到 TCToolbox {published} 批、因 Universalis 不穩延後預取 {deferred} 次");
+        sb.Append($"、其中 Alt 重整排入 {sources[(int)FetchSource.Alt]} 件、送出時這次載入已查過 {repeat} 件／首次 {first} 件");
         return sb.ToString();
     }
 }

@@ -112,7 +112,7 @@ public class ItemPriceLookup : IDisposable {
             // the fetch completes. Don't cancel an in-flight fetch - its result is fresh enough.
             refreshingItems[itemId] = 0;
             if (!activeTasks.ContainsKey((s.WorldId, itemId)) && !IsQueued(itemId))
-                Enqueue(itemId, FetchSource.Hover);
+                Enqueue(itemId, FetchSource.Alt);
             return (cached, LookupState.Refreshing);
         }
 
@@ -401,6 +401,9 @@ public class ItemPriceLookup : IDisposable {
             if (s == null)
                 return null;
             var fetchStart = DateTime.Now;
+            // 量測：這次載入內查過的件數（共用表裡多半是自己發布的，先問表也省不到別人的份）。
+            var repeat = itemIds.Count(id => s.LastUpdated.ContainsKey(id));
+            plugin.Stats.Sent(repeat, itemIds.Count - repeat);
             var result = await plugin.UniversalisClientV2.GetMarketBoardDataList(s.WorldId, itemIds, token.Token);
             if (result != null) {
                 // Overlay fresher own-world data seen on the in-game market board before it hits the tooltip/cache.
