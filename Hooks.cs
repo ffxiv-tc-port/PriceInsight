@@ -1,5 +1,7 @@
 using System;
 using Dalamud.Game.Addon.Lifecycle;
+using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
+using Dalamud.Plugin.Services;
 using Dalamud.Hooking;
 using Dalamud.Utility.Signatures;
 using FFXIVClientStructs.FFXIV.Component.GUI;
@@ -8,6 +10,9 @@ namespace PriceInsight;
 
 public class Hooks : IDisposable {
     private readonly PriceInsightPlugin plugin;
+    // Kept so Dispose can unregister exactly these two instead of waiting for the scoped service teardown.
+    private readonly IAddonLifecycle.AddonEventDelegate restoreTooltip;
+    private readonly IAddonLifecycle.AddonEventDelegate updateTooltip;
 
     private unsafe delegate byte AgentItemDetailOnItemHovered(void* a1, void* a2, void* a3, void* a4, uint a5, uint a6, int* a7);
 
@@ -37,8 +42,10 @@ public class Hooks : IDisposable {
             Service.PluginLog.Warning("Hooks: 特徵碼對不上 ItemDetailSetPositionPreservingOriginal（遊戲改版後需要更新）：加上價格後的道具提示視窗超出畫面下緣時不會自動上移，價格照常顯示");
 
         agentItemDetailOnItemHovered?.Enable();
-        Service.AddonLifecycle.RegisterListener(AddonEvent.PreRequestedUpdate, "ItemDetail", (_, args) => ItemPriceTooltip.RestoreToNormal((AtkUnitBase*)args.Addon.Address));
-        Service.AddonLifecycle.RegisterListener(AddonEvent.PostRequestedUpdate, "ItemDetail", (_, args) => plugin.ItemPriceTooltip.OnItemTooltip((AtkUnitBase*)args.Addon.Address));
+        restoreTooltip = (_, args) => ItemPriceTooltip.RestoreToNormal((AtkUnitBase*)args.Addon.Address);
+        updateTooltip = (_, args) => plugin.ItemPriceTooltip.OnItemTooltip((AtkUnitBase*)args.Addon.Address);
+        Service.AddonLifecycle.RegisterListener(AddonEvent.PreRequestedUpdate, "ItemDetail", restoreTooltip);
+        Service.AddonLifecycle.RegisterListener(AddonEvent.PostRequestedUpdate, "ItemDetail", updateTooltip);
     }
 
     private unsafe byte AgentItemDetailOnItemHoveredDetour(void* a1, void* a2, void* a3, void* a4, uint a5, uint a6, int* a7) {
@@ -55,6 +62,8 @@ public class Hooks : IDisposable {
 
     public void Dispose() {
         agentItemDetailOnItemHovered?.Dispose();
+        // Marks both listeners removed at once (Dalamud drops them from its list on the next tick).
+        Service.AddonLifecycle.UnregisterListener(restoreTooltip, updateTooltip);
     }
 
 }

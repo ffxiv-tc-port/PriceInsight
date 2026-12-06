@@ -25,6 +25,9 @@ public class ItemPriceTooltip(PriceInsightPlugin plugin) : IDisposable {
 
     public int? LastItemQuantity;
 
+    // Set first thing in Dispose; every entry point that touches the ItemDetail nodes checks it.
+    private volatile bool disposed;
+
     // Alt edge-trigger state: refresh fires once when alt goes down (or when a new item is
     // hovered with alt already held), never continuously while alt stays held.
     private bool altWasHeld;
@@ -91,6 +94,8 @@ public class ItemPriceTooltip(PriceInsightPlugin plugin) : IDisposable {
     }
 
     public unsafe void OnItemTooltip(AtkUnitBase* itemTooltip) {
+        if (disposed)
+            return;
         var hoveredItem = Service.GameGui.HoveredItem;
         var altHeld = plugin.Configuration.RefreshWithAlt && Service.KeyState[VirtualKey.MENU];
         var refresh = altHeld && (!altWasHeld || lastEvaluatedItem != hoveredItem);
@@ -110,7 +115,7 @@ public class ItemPriceTooltip(PriceInsightPlugin plugin) : IDisposable {
     }
 
     private unsafe void UpdateItemTooltip(AtkUnitBase* itemTooltip, List<Payload> payloads) {
-        if (payloads.Count == 0) {
+        if (disposed || payloads.Count == 0) {
             return;
         }
 
@@ -472,19 +477,7 @@ public class ItemPriceTooltip(PriceInsightPlugin plugin) : IDisposable {
         var (itemId, conversion) = ResolveHovered(Service.GameGui.HoveredItem);
         if (mbData.TryGetValue((uint)(itemId % 500000), out var data)) {
             var newText = ParseMbData(itemId, itemId >= 500000, data, LookupState.Marketable, conversion);
-            Service.Framework.RunOnFrameworkThread(() => {
-                try {
-                    var tooltip = Service.GameGui.GetAddonByName("ItemDetail");
-                    unsafe {
-                        if (tooltip.IsNull || !tooltip.IsVisible)
-                            return;
-                        RestoreToNormal((AtkUnitBase*)tooltip.Address);
-                        UpdateItemTooltip((AtkUnitBase*)tooltip.Address, newText);
-                    }
-                } catch (Exception e) {
-                    Service.PluginLog.Error(e, "Failed to update tooltip");
-                }
-            });
+            ScheduleTooltipUpdate(newText);
         }
     }
 
@@ -494,7 +487,17 @@ public class ItemPriceTooltip(PriceInsightPlugin plugin) : IDisposable {
         // Keep showing the retained cache entry (if any) with a failure hint instead of wiping it.
         var cached = plugin.ItemPriceLookup.GetCached(hoveredItem);
         var newText = ParseMbData(hoveredItem, hoveredItem >= 500000, cached, LookupState.Faulted, conversion);
+        ScheduleTooltipUpdate(newText);
+    }
+
+    // Called from the lookup's thread-pool continuation. While the framework unloads, RunOnFrameworkThread
+    // runs the action right here on the pool, so the action itself refuses to touch UI off the framework thread.
+    private void ScheduleTooltipUpdate(List<Payload> newText) {
+        if (disposed || Service.Framework.IsFrameworkUnloading)
+            return;
         Service.Framework.RunOnFrameworkThread(() => {
+            if (disposed || !Service.Framework.IsInFrameworkUpdateThread)
+                return;
             try {
                 var tooltip = Service.GameGui.GetAddonByName("ItemDetail");
                 unsafe {
@@ -641,12 +644,10 @@ public class ItemPriceTooltip(PriceInsightPlugin plugin) : IDisposable {
         return "just now".Loc();
     }
 
+    // No finalizer on purpose: Cleanup walks and edits the ItemDetail node tree, which is only
+    // safe on the framework thread, never on the finalizer thread.
     public void Dispose() {
-        Cleanup();
-        GC.SuppressFinalize(this);
-    }
-
-    ~ItemPriceTooltip() {
+        disposed = true;
         Cleanup();
     }
 }

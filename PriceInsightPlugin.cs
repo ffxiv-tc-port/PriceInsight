@@ -221,21 +221,35 @@ public class PriceInsightPlugin : IDalamudPlugin {
         configUi.SettingsVisible = true;
     }
 
+    // Each step on its own so one throwing cannot skip the rest; above all the node cleanup must run.
+    // Lookups are cancelled before the nodes are removed, so no finished lookup can put them back.
     public void Dispose() {
-        Service.CommandManager.RemoveHandler("/priceinsight");
-        Service.ClientState.Logout -= ResetSession;
-        Service.ClientState.Login -= ClientOnLogin;
-        Service.ClientState.TerritoryChanged -= ClientOnTerritoryChanged;
-        Service.Framework.Update -= OnFrameworkUpdate;
-        Service.MarketBoard.OfferingsReceived -= MarketBoardOnOfferingsReceived;
-        Service.MarketBoard.HistoryReceived -= MarketBoardOnHistoryReceived;
-        Service.MarketBoard.TaxRatesReceived -= MarketBoardOnTaxRatesReceived;
-        Hooks.Dispose();
-        ItemPriceTooltip.Dispose();
-        ItemPriceLookup.Dispose();
-        UniversalisClientV2.Dispose();
-        configUi.Dispose();
-        if (Stats.TryFlush(DateTime.Now, force: true) is { } summary)
-            Service.PluginLog.Information(summary + "（卸載前）");
+        DisposeStep("events", () => {
+            Service.CommandManager.RemoveHandler("/priceinsight");
+            Service.ClientState.Logout -= ResetSession;
+            Service.ClientState.Login -= ClientOnLogin;
+            Service.ClientState.TerritoryChanged -= ClientOnTerritoryChanged;
+            Service.Framework.Update -= OnFrameworkUpdate;
+            Service.MarketBoard.OfferingsReceived -= MarketBoardOnOfferingsReceived;
+            Service.MarketBoard.HistoryReceived -= MarketBoardOnHistoryReceived;
+            Service.MarketBoard.TaxRatesReceived -= MarketBoardOnTaxRatesReceived;
+        });
+        DisposeStep(nameof(ItemPriceLookup), () => ItemPriceLookup.Dispose());
+        DisposeStep(nameof(Hooks), () => Hooks.Dispose());
+        DisposeStep(nameof(ItemPriceTooltip), () => ItemPriceTooltip.Dispose());
+        DisposeStep(nameof(UniversalisClientV2), () => UniversalisClientV2.Dispose());
+        DisposeStep(nameof(configUi), () => configUi.Dispose());
+        DisposeStep("stats", () => {
+            if (Stats.TryFlush(DateTime.Now, force: true) is { } summary)
+                Service.PluginLog.Information(summary + "（卸載前）");
+        });
+    }
+
+    private static void DisposeStep(string what, Action step) {
+        try {
+            step();
+        } catch (Exception e) {
+            Service.PluginLog.Error(e, $"[PriceInsight] 卸載時 {what} 失敗，其餘步驟照常進行");
+        }
     }
 }
