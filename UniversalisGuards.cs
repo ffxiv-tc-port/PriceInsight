@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace PriceInsight;
 
@@ -65,6 +66,64 @@ internal static class LookupBatch {
         }
 
         return items;
+    }
+}
+
+/// <summary>
+/// 進行中的查詢（每件一筆）。契約：一批的每件都先登記、才開始送；每件在那批結束後一定自己移除，
+/// 而且只移除自己這批登記的那筆（同一件被較新的一批重登記時不會被舊的一批清掉）。
+/// </summary>
+internal sealed class InFlightLookups<TKey> where TKey : notnull {
+    private readonly ConcurrentDictionary<TKey, (Task Task, object Batch)> entries = new();
+
+    public int Count => entries.Count;
+
+    /// <summary>還沒結束的才算在途；已結束卻還留著的順手移除。</summary>
+    public bool IsInFlight(TKey key) {
+        if (!entries.TryGetValue(key, out var entry))
+            return false;
+        if (!entry.Task.IsCompleted)
+            return true;
+        entries.TryRemove(new KeyValuePair<TKey, (Task, object)>(key, entry));
+        return false;
+    }
+
+    /// <param name="start">送出這一批；可以同步完成或擲例外。</param>
+    /// <param name="onItem">每件的收尾，拿到的是這一批的結果（可能故障或取消）；它擲的例外只會被吞掉。</param>
+    /// <returns><paramref name="start"/> 的結果。</returns>
+    public Task<T> Run<T>(IEnumerable<TKey> keys, Func<Task<T>> start, Func<TKey, Task<T>, Task> onItem) {
+        var batch = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        foreach (var key in keys)
+            entries[key] = (Item(key), batch);
+
+        Task<T> started;
+        try {
+            started = start();
+        } catch (Exception e) {
+            started = Task.FromException<T>(e);
+        }
+
+        started.ContinueWith(t => {
+            if (t.IsFaulted)
+                batch.TrySetException(t.Exception!.InnerExceptions);
+            else if (t.IsCanceled)
+                batch.TrySetCanceled();
+            else
+                batch.TrySetResult(t.Result);
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return started;
+
+        async Task Item(TKey key) {
+            try {
+                await batch.Task.ContinueWith(static _ => { }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                await onItem(key, batch.Task);
+            } catch (Exception) {
+                // onItem 自己負責記錄；這裡只保證一定走到 finally。
+            } finally {
+                if (entries.TryGetValue(key, out var entry) && ReferenceEquals(entry.Batch, batch))
+                    entries.TryRemove(new KeyValuePair<TKey, (Task, object)>(key, entry));
+            }
+        }
     }
 }
 

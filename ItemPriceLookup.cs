@@ -33,7 +33,7 @@ public class ItemPriceLookup : IDisposable {
     private readonly PrefetchHealthGate prefetchGate = new();
     private volatile bool prefetchDeferred;
     // Keyed by world too: a lookup still running for the world just left must not mask the same item on the new one.
-    private readonly ConcurrentDictionary<(uint WorldId, uint ItemId), (Task Task, CancellationTokenSource Token)> activeTasks = new();
+    private readonly InFlightLookups<(uint WorldId, uint ItemId)> activeTasks = new();
     // Items whose cached entry is still shown while a forced (alt) refresh is in flight.
     private readonly ConcurrentDictionary<uint, byte> refreshingItems = new();
     // An entry younger than this is not worth re-fetching on a forced refresh.
@@ -111,7 +111,9 @@ public class ItemPriceLookup : IDisposable {
             // Keep showing the old entry while the refresh lookup runs; it gets swapped out once
             // the fetch completes. Don't cancel an in-flight fetch - its result is fresh enough.
             refreshingItems[itemId] = 0;
-            if (!activeTasks.ContainsKey((s.WorldId, itemId)) && !IsQueued(itemId))
+            // Only the user queue counts: a prefetch entry for an already cached item is skipped
+            // when taken, which would leave the refresh marker behind.
+            if (!IsInFlight(s.WorldId, itemId) && !requestedItems.Contains(itemId))
                 Enqueue(itemId, FetchSource.Alt);
             return (cached, LookupState.Refreshing);
         }
@@ -123,8 +125,8 @@ public class ItemPriceLookup : IDisposable {
                 plugin.Stats.HoverCacheHit();
             return (cached, refreshingItems.ContainsKey(itemId) ? LookupState.Refreshing : LookupState.Marketable);
         }
-        if (activeTasks.TryGetValue((s.WorldId, itemId), out var t))
-            return (null, t.Task.IsFaulted ? LookupState.Faulted : LookupState.Marketable);
+        if (IsInFlight(s.WorldId, itemId))
+            return (null, LookupState.Marketable);
         // Alt skips the per-item cooldown (the user asked explicitly) but not the circuit breaker.
         if (suspended)
             return (null, LookupState.Faulted);
@@ -139,6 +141,8 @@ public class ItemPriceLookup : IDisposable {
 
         return (null, LookupState.Marketable);
     }
+
+    private bool IsInFlight(uint worldId, uint itemId) => activeTasks.IsInFlight((worldId, itemId));
 
     // A held-back prefetch entry does not count: a hover must not wait for Universalis to recover.
     private bool IsQueued(uint itemId) =>
@@ -179,7 +183,7 @@ public class ItemPriceLookup : IDisposable {
                 plugin.Stats.PrefetchCacheHit();
                 continue;
             }
-            if (activeTasks.TryGetValue((s.WorldId, itemId), out var t) && !t.Task.IsFaulted)
+            if (IsInFlight(s.WorldId, itemId))
                 continue;
             if (s.Failures.IsCoolingDown(itemId, now)) {
                 plugin.Stats.CooldownSkip();
@@ -205,12 +209,13 @@ public class ItemPriceLookup : IDisposable {
                     continue;
                 var s = store;
                 var items = LookupBatch.Take(requestedItems, prefetchItems, PrefetchAllowed,
-                    id => s != null && (s.Cache.Get(id.ToString()) != null
-                          || (activeTasks.TryGetValue((s.WorldId, id), out var t) && !t.Task.IsFaulted)));
+                    id => s != null && (s.Cache.Get(id.ToString()) != null || IsInFlight(s.WorldId, id)));
                 if (items.Count == 0)
                     continue;
                 if (plugin.UniversalisClientV2.IsSuspended(DateTime.Now)) {
                     // Dropped, not marked as failed: nothing was asked, so the per-item cooldown must not start.
+                    foreach (var id in items)
+                        refreshingItems.TryRemove(id, out _);
                     plugin.ItemPriceTooltip.FetchFailed(items);
                     continue;
                 }
@@ -364,38 +369,42 @@ public class ItemPriceLookup : IDisposable {
     }
 
     private Task<Dictionary<uint, MarketBoardData>?> FetchInternal(ICollection<uint> itemIds) {
-        var token = CancellationTokenSource.CreateLinkedTokenSource(cancellationTokenSource.Token);
+        // The session token: it is only ever cancelled by Dispose (logout or unload).
+        var token = cancellationTokenSource.Token;
         // Captured once so a batch can only ever write into the world it was asked for.
         var s = store;
         var worldId = s?.WorldId ?? 0;
-        var itemTask = FetchItemTask();
+        // Every item is registered before the request starts, so a lookup that finishes at once
+        // (circuit breaker opened meanwhile) cannot remove its entry before it was added.
+        return activeTasks.Run(itemIds.Select(id => (worldId, id)), FetchItemTask, (key, batch) => StoreItemResult(key.ItemId, batch));
 
-        foreach (var id in itemIds) {
-            var task = Task.Run(async () => {
-                var items = await itemTask;
-                if (s != null) {
-                    if (items != null && items.TryGetValue(id, out var value)) {
-                        var duration = value.HasAnyData() ? SuccessfulCacheDuration : EmptyCacheDuration;
-                        s.Cache.Set(id.ToString(), value, duration);
-                        s.LastUpdated[id] = DateTime.Now;
-                        s.Failures.Clear(id);
-                    } else if (SynthesizeFromLiveData(s, id) is { } fromGameData) {
-                        // Shorter lifetime so Universalis still gets retried for the cross-world scopes.
-                        s.Cache.Set(id.ToString(), fromGameData, TimeSpan.FromMinutes(15));
-                        s.LastUpdated[id] = DateTime.Now;
-                    } else if (!token.Token.IsCancellationRequested) {
-                        s.Failures.MarkFailed(id, DateTime.Now);
-                    }
+        async Task StoreItemResult(uint id, Task<Dictionary<uint, MarketBoardData>?> batch) {
+            try {
+                var items = await batch;
+                if (s == null)
+                    return;
+                if (items != null && items.TryGetValue(id, out var value)) {
+                    var duration = value.HasAnyData() ? SuccessfulCacheDuration : EmptyCacheDuration;
+                    s.Cache.Set(id.ToString(), value, duration);
+                    s.LastUpdated[id] = DateTime.Now;
+                    s.Failures.Clear(id);
+                } else if (SynthesizeFromLiveData(s, id) is { } fromGameData) {
+                    // Shorter lifetime so Universalis still gets retried for the cross-world scopes.
+                    s.Cache.Set(id.ToString(), fromGameData, TimeSpan.FromMinutes(15));
+                    s.LastUpdated[id] = DateTime.Now;
+                } else if (!token.IsCancellationRequested) {
+                    s.Failures.MarkFailed(id, DateTime.Now);
                 }
-
-                activeTasks.TryRemove((worldId, id), out _);
+            } catch (Exception) when (!token.IsCancellationRequested) {
+                // The batch itself threw: start the cooldown so a hover shows the failure instead of
+                // re-sending the same lookup at once; Alt still retries.
+                s?.Failures.MarkFailed(id, DateTime.Now);
+            } catch (Exception) {
+                // Cancelled with the session: nothing to record.
+            } finally {
                 refreshingItems.TryRemove(id, out _);
-            }, token.Token);
-            task.ContinueWith(_ => { }, TaskContinuationOptions.OnlyOnCanceled);
-            activeTasks[(worldId, id)] = (task, token);
+            }
         }
-
-        return itemTask;
 
         async Task<Dictionary<uint, MarketBoardData>?> FetchItemTask() {
             if (s == null)
@@ -404,7 +413,7 @@ public class ItemPriceLookup : IDisposable {
             // 量測：這次載入內查過的件數（共用表裡多半是自己發布的，先問表也省不到別人的份）。
             var repeat = itemIds.Count(id => s.LastUpdated.ContainsKey(id));
             plugin.Stats.Sent(repeat, itemIds.Count - repeat);
-            var result = await plugin.UniversalisClientV2.GetMarketBoardDataList(s.WorldId, itemIds, token.Token);
+            var result = await plugin.UniversalisClientV2.GetMarketBoardDataList(s.WorldId, itemIds, token);
             if (result != null) {
                 // Overlay fresher own-world data seen on the in-game market board before it hits the tooltip/cache.
                 foreach (var id in itemIds) {
@@ -412,20 +421,22 @@ public class ItemPriceLookup : IDisposable {
                         result[id] = MergeLiveWorldData(s, id, value);
                 }
 
-                plugin.ItemPriceTooltip.Refresh(result);
+                // A cancelled lookup belongs to a session or plugin that is going away: no tooltip writes.
+                if (!token.IsCancellationRequested)
+                    plugin.ItemPriceTooltip.Refresh(result);
 
                 // Items the batch could not resolve (and that we cannot synthesize from live board
                 // data) would otherwise leave the tooltip spinning on "being obtained.." forever.
                 // Surface the failure hint so the user can alt-retry; items we do have live data for
                 // are left to the synthesis path above and must not be reported as a failure.
-                if (!token.Token.IsCancellationRequested) {
+                if (!token.IsCancellationRequested) {
                     var unresolvedItems = itemIds
                         .Where(id => !result.ContainsKey(id) && !s.LiveWorldData.ContainsKey(id))
                         .ToArray();
                     if (unresolvedItems.Length > 0)
                         plugin.ItemPriceTooltip.FetchFailed(unresolvedItems);
                 }
-            } else if (!token.Token.IsCancellationRequested)
+            } else if (!token.IsCancellationRequested)
                 // A cancelled lookup (alt-refresh requeues the item, logout/unload tears us down) is not a fetch failure.
                 plugin.ItemPriceTooltip.FetchFailed(itemIds);
             Service.PluginLog.Debug($"Fetching {itemIds.Count} items took {(DateTime.Now - fetchStart).TotalMilliseconds:F0}ms");
