@@ -491,7 +491,7 @@ public class ItemPriceTooltip(PriceInsightPlugin plugin) : IDisposable {
     }
 
     public void Refresh(IDictionary<uint, MarketBoardData> mbData) {
-        if (Service.GameGui.HoveredItem >= 2000000) return;
+        if (!ItemPriceLookup.IsPricedRange(Service.GameGui.HoveredItem)) return;
         var (itemId, conversion) = ResolveHovered(Service.GameGui.HoveredItem);
         if (mbData.TryGetValue((uint)(itemId % 500000), out var data)) {
             var newText = ParseMbData(itemId, itemId >= 500000, data, LookupState.Marketable, conversion);
@@ -500,8 +500,9 @@ public class ItemPriceTooltip(PriceInsightPlugin plugin) : IDisposable {
     }
 
     public void FetchFailed(ICollection<uint> items) {
+        if (!ItemPriceLookup.IsPricedRange(Service.GameGui.HoveredItem)) return;
         var (hoveredItem, conversion) = ResolveHovered(Service.GameGui.HoveredItem);
-        if (!items.Contains((uint)hoveredItem % 500000)) return;
+        if (!items.Contains((uint)(hoveredItem % 500000))) return;
         // Keep showing the retained cache entry (if any) with a failure hint instead of wiping it.
         var cached = plugin.ItemPriceLookup.GetCached(hoveredItem);
         var newText = ParseMbData(hoveredItem, hoveredItem >= 500000, cached, LookupState.Faulted, conversion);

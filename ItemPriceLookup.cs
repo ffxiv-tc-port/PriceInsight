@@ -160,9 +160,12 @@ public class ItemPriceLookup : IDisposable {
         return s.Cache.Get<MarketBoardData>(itemId.ToString()) is { IsNull: false, Value: var mbData } ? mbData : null;
     }
 
+    /// <summary>Key items (2,000,000+) and collectables (500,000+) are never priced; HQ (1,000,000+) is.</summary>
+    internal static bool IsPricedRange(ulong fullItemId) => fullItemId is not (>= 2000000 or >= 500000 and < 1000000);
+
     private static bool ToMarketableItemId(ulong fullItemId, out uint itemId, ExcelSheet<Item>? sheet = null) {
         itemId = (uint)(fullItemId % 500000);
-        if (fullItemId is >= 2000000 or >= 500000 and < 1000000)
+        if (!IsPricedRange(fullItemId))
             return false;
         sheet ??= Service.DataManager.Excel.GetSheet<Item>();
         return sheet.GetRowOrDefault(itemId) is not null and not { ItemSearchCategory.RowId: 0 };
@@ -309,7 +312,12 @@ public class ItemPriceLookup : IDisposable {
             return;
         var merged = MergeLiveWorldData(s, itemId, mbData);
         if (!ReferenceEquals(merged, mbData)) {
-            s.Cache.Set(itemId.ToString(), merged, TimeSpan.FromMinutes(90));
+            // Keep the entry's own remaining lifetime: a short-lived (empty or synthesized) entry must still
+            // expire on time so Universalis gets asked again for the scopes the board cannot see.
+            var remaining = s.Cache.GetExpiration(itemId.ToString());
+            if (remaining <= TimeSpan.Zero)
+                return;
+            s.Cache.Set(itemId.ToString(), merged, remaining < SuccessfulCacheDuration ? remaining : SuccessfulCacheDuration);
             s.LastUpdated[itemId] = DateTime.Now;
         }
     }
