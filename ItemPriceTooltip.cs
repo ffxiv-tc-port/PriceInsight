@@ -110,6 +110,7 @@ public class ItemPriceTooltip(PriceInsightPlugin plugin) : IDisposable {
     public unsafe void OnItemTooltip(AtkUnitBase* itemTooltip) {
         if (disposed)
             return;
+        plugin.Stats.TooltipUpdate();
         var hoveredItem = Service.GameGui.HoveredItem;
         var altHeld = plugin.Configuration.RefreshWithAlt && Service.KeyState[VirtualKey.MENU];
         var refresh = altHeld && (!altWasHeld || lastEvaluatedItem != hoveredItem);
