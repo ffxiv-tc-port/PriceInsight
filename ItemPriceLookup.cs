@@ -28,6 +28,10 @@ public class ItemPriceLookup : IDisposable {
     }
 
     private readonly ConcurrentQueue<uint> requestedItems = new();
+    // Inventory/saddlebag/retainer prefetch; held back (not dropped) while TCToolbox reports Universalis unstable.
+    private readonly ConcurrentQueue<uint> prefetchItems = new();
+    private readonly PrefetchHealthGate prefetchGate = new();
+    private volatile bool prefetchDeferred;
     // Keyed by world too: a lookup still running for the world just left must not mask the same item on the new one.
     private readonly ConcurrentDictionary<(uint WorldId, uint ItemId), (Task Task, CancellationTokenSource Token)> activeTasks = new();
     // Items whose cached entry is still shown while a forced (alt) refresh is in flight.
@@ -107,7 +111,7 @@ public class ItemPriceLookup : IDisposable {
             // Keep showing the old entry while the refresh lookup runs; it gets swapped out once
             // the fetch completes. Don't cancel an in-flight fetch - its result is fresh enough.
             refreshingItems[itemId] = 0;
-            if (!activeTasks.ContainsKey((s.WorldId, itemId)) && !requestedItems.Contains(itemId))
+            if (!activeTasks.ContainsKey((s.WorldId, itemId)) && !IsQueued(itemId))
                 Enqueue(itemId, FetchSource.Hover);
             return (cached, LookupState.Refreshing);
         }
@@ -130,11 +134,15 @@ public class ItemPriceLookup : IDisposable {
             return (null, LookupState.Faulted);
         }
 
-        if (!requestedItems.Contains(itemId))
+        if (!IsQueued(itemId))
             Enqueue(itemId, FetchSource.Hover);
 
         return (null, LookupState.Marketable);
     }
+
+    // A held-back prefetch entry does not count: a hover must not wait for Universalis to recover.
+    private bool IsQueued(uint itemId) =>
+        requestedItems.Contains(itemId) || (!prefetchDeferred && prefetchItems.Contains(itemId));
 
     private void Enqueue(uint itemId, FetchSource source) {
         requestedItems.Enqueue(itemId);
@@ -177,8 +185,8 @@ public class ItemPriceLookup : IDisposable {
                 plugin.Stats.CooldownSkip();
                 continue;
             }
-            if (!requestedItems.Contains(itemId)) {
-                requestedItems.Enqueue(itemId);
+            if (!requestedItems.Contains(itemId) && !prefetchItems.Contains(itemId)) {
+                prefetchItems.Enqueue(itemId);
                 queued++;
             }
         }
@@ -193,11 +201,14 @@ public class ItemPriceLookup : IDisposable {
             try {
                 if (plugin.Stats.TryFlush(DateTime.Now) is { } summary)
                     Service.PluginLog.Information(summary);
-                if (requestedItems.IsEmpty)
+                if (requestedItems.IsEmpty && prefetchItems.IsEmpty)
                     continue;
-                var items = new HashSet<uint>();
-                while (items.Count < 50 && requestedItems.TryDequeue(out var item))
-                    items.Add(item);
+                var s = store;
+                var items = LookupBatch.Take(requestedItems, prefetchItems, PrefetchAllowed,
+                    id => s != null && (s.Cache.Get(id.ToString()) != null
+                          || (activeTasks.TryGetValue((s.WorldId, id), out var t) && !t.Task.IsFaulted)));
+                if (items.Count == 0)
+                    continue;
                 if (plugin.UniversalisClientV2.IsSuspended(DateTime.Now)) {
                     // Dropped, not marked as failed: nothing was asked, so the per-item cooldown must not start.
                     plugin.ItemPriceTooltip.FetchFailed(items);
@@ -212,6 +223,18 @@ public class ItemPriceLookup : IDisposable {
         }
 
         timer.Dispose();
+    }
+
+    // Queue loop only (thread pool), which is where the TCToolbox IPC may be called from.
+    private bool PrefetchAllowed() {
+        var deferred = prefetchGate.ShouldDefer(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), plugin.UniversalisHub.PausedUntilMs, out var started);
+        prefetchDeferred = deferred;
+        if (started) {
+            plugin.Stats.PrefetchDeferred();
+            Service.PluginLog.Information($"[PriceInsight] TCToolbox 回報 Universalis 不穩，預取先延後（{prefetchItems.Count} 件留在佇列）；滑鼠移到道具與 Alt 重整照常查。");
+        }
+
+        return !deferred;
     }
 
     // Market board packets arrive on the framework thread (hooked via InfoProxyItemSearch).

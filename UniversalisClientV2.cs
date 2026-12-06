@@ -46,13 +46,15 @@ public class UniversalisClientV2 : IDisposable {
     private readonly HappyEyeballsCallback happyEyeballsCallback;
     private readonly HttpClient httpClient;
     private readonly UniversalisStats stats;
+    private readonly TcUniversalisHubClient hub;
     private readonly CircuitBreaker breaker = new();
 
     // Lookups that still failed after the retry because the connection dropped; reset by any lookup that completes.
     private int consecutiveDroppedConnections;
 
-    internal UniversalisClientV2(UniversalisStats stats) {
+    internal UniversalisClientV2(UniversalisStats stats, TcUniversalisHubClient hub) {
         this.stats = stats;
+        this.hub = hub;
         happyEyeballsCallback = new HappyEyeballsCallback();
         httpClient = new HttpClient(new SocketsHttpHandler {
             AutomaticDecompression = DecompressionMethods.All, ConnectCallback = happyEyeballsCallback.ConnectCallback,
@@ -106,16 +108,21 @@ public class UniversalisClientV2 : IDisposable {
             // Still transient after the retry: server-side/rate-limit issue, not something the user can act on.
             Service.PluginLog.Warning("Universalis is having issues (HTTP {0}) while fetching itemIds {1}.", ex.StatusCode, itemId);
             RecordFailure();
+            hub.Report(ex.StatusCode == HttpStatusCode.TooManyRequests ? TcUniversalisHubClient.OutcomeRateLimited : TcUniversalisHubClient.OutcomeTransient, 0);
             return null;
         } catch (HttpRequestException ex) when (UniversalisRetry.IsConnectionDropped(ex)) {
             // Network-level and outside the user's control; one line, the stack adds nothing.
             Service.PluginLog.Warning("Universalis connection dropped again after the retry ({0}) while fetching itemIds {1}; {2} in a row.",
                 DescribeDrop(ex), itemId, Interlocked.Increment(ref consecutiveDroppedConnections));
             RecordFailure();
+            hub.Report(TcUniversalisHubClient.OutcomeTransient, 0);
             return null;
         } catch (Exception ex) {
             Service.PluginLog.Error(ex, "Failed to retrieve data from Universalis for itemIds {0}.", itemId);
             RecordFailure();
+            // HttpClient's own timeout surfaces as a cancellation the caller never asked for.
+            if (ex is TaskCanceledException or TimeoutException)
+                hub.Report(TcUniversalisHubClient.OutcomeTransient, 0);
             return null;
         }
     }
@@ -141,12 +148,17 @@ public class UniversalisClientV2 : IDisposable {
 
         var items = new Dictionary<uint, MarketBoardData>();
         var unresolvedItems = new HashSet<uint>();
+        var fetchedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         if (result.StatusCode == HttpStatusCode.OK) {
-            await using var responseStream = await result.Content.ReadAsStreamAsync(cancellationToken);
-            var json = await JsonSerializer.DeserializeAsync<AggregatedMarketBoardData>(responseStream, cancellationToken: cancellationToken);
+            // Read as text (not streamed) so the same body can be handed to TCToolbox's shared table.
+            var body = await result.Content.ReadAsStringAsync(cancellationToken);
+            var json = JsonSerializer.Deserialize<AggregatedMarketBoardData>(body);
             if (json == null) {
                 throw new HttpRequestException("Universalis returned null response");
             }
+
+            if (hub.Publish(homeWorldId, itemId.ToArray(), 200, body, fetchedAtMs))
+                stats.HubPublished();
 
             if (json.results != null) {
                 foreach (var item in json.results) {
@@ -162,6 +174,9 @@ public class UniversalisClientV2 : IDisposable {
             // Universalis' current marketable-item list. This happens for dyes that remain
             // marketable on the Traditional Chinese client but were consolidated in global 7.5.
             unresolvedItems.UnionWith(itemId);
+            // TCToolbox only trusts a 400 for a single item, so a multi-item 400 is not worth the call.
+            if (itemId.Count == 1 && hub.Publish(homeWorldId, itemId.ToArray(), 400, null, fetchedAtMs))
+                stats.HubPublished();
         }
 
         if (unresolvedItems.Count > 0) {

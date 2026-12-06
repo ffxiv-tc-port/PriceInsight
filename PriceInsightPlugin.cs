@@ -20,6 +20,9 @@ public class PriceInsightPlugin : IDalamudPlugin {
     public ItemPriceLookup ItemPriceLookup { get; private set; }
     public UniversalisClientV2 UniversalisClientV2 { get; }
 
+    /// <summary>TCToolbox 共用 Universalis 狀態（發布、回報、背景暫停）；TCToolbox 不在時每個呼叫都是空操作。</summary>
+    internal TcUniversalisHubClient UniversalisHub { get; }
+
     /// <summary>Marketbuddy 被動市場快取的讀取端(沒裝時每次查詢一律靜默回 null)。</summary>
     internal MarketbuddyBridge MarketbuddyBridge { get; }
 
@@ -46,7 +49,8 @@ public class PriceInsightPlugin : IDalamudPlugin {
 
         Configuration = Configuration.Get(pluginInterface);
 
-        UniversalisClientV2 = new UniversalisClientV2(Stats);
+        UniversalisHub = TcUniversalisHubClient.Create(pluginInterface, "PriceInsight", msg => Service.PluginLog.Information(msg));
+        UniversalisClientV2 = new UniversalisClientV2(Stats, UniversalisHub);
         arMultiModeEnabled = pluginInterface.GetIpcSubscriber<bool>("AutoRetainer.GetMultiModeEnabled");
         // 🔴 必須排在 ItemPriceTooltip 之前:提示視窗一被畫就會用到它。
         //    建構子只是把 CallGate 的訂閱物件拿到手,不會去呼叫 Marketbuddy。

@@ -21,6 +21,53 @@ internal static class PrefetchPolicy {
         prefetchEnabled && !(skipDuringMultiMode && multiModeEnabled == true);
 }
 
+/// <summary>
+/// 預取（登入／背包／鞍囊／僱員）要不要因為 TCToolbox 共用的「Universalis 不穩」狀態延後。只延後、不丟；
+/// 使用者觸發的查詢（滑鼠移上、Alt）不經過這裡。只由查價佇列那一條迴圈呼叫。
+/// </summary>
+internal sealed class PrefetchHealthGate {
+    private long pausedUntilMs;
+
+    public bool Deferred { get; private set; }
+
+    /// <param name="readPausedUntil">讀暫停到期的 Unix 毫秒（0＝不暫停）；暫停期間不重讀。</param>
+    /// <param name="started">這次讀到新的一段暫停（統計「延後幾次」用）。</param>
+    public bool ShouldDefer(long nowMs, Func<long> readPausedUntil, out bool started) {
+        started = false;
+        if (nowMs < pausedUntilMs)
+            return Deferred = true;
+        var until = readPausedUntil();
+        if (until <= nowMs)
+            return Deferred = false;
+        pausedUntilMs = until;
+        started = true;
+        return Deferred = true;
+    }
+}
+
+internal static class LookupBatch {
+    public const int MaxItems = 50;
+
+    /// <summary>
+    /// 先取使用者觸發的，再用預取補滿到 <see cref="MaxItems"/>；<paramref name="includePrefetch"/> 為 false 時預取原地留著。
+    /// <paramref name="alreadyHandled"/>：取出時已有快取或正在查的預取件直接略過，延後期間被滑鼠查過的不會再送一次。
+    /// </summary>
+    public static HashSet<uint> Take(ConcurrentQueue<uint> requested, ConcurrentQueue<uint> prefetch, Func<bool> includePrefetch,
+        Func<uint, bool> alreadyHandled) {
+        var items = new HashSet<uint>();
+        while (items.Count < MaxItems && requested.TryDequeue(out var item))
+            items.Add(item);
+        if (items.Count >= MaxItems || prefetch.IsEmpty || !includePrefetch())
+            return items;
+        while (items.Count < MaxItems && prefetch.TryDequeue(out var item)) {
+            if (!items.Contains(item) && !alreadyHandled(item))
+                items.Add(item);
+        }
+
+        return items;
+    }
+}
+
 /// <summary>單一道具查詢失敗後的冷卻：冷卻期內不再自動重查（滑鼠移上與預取都不送），使用者按 Alt 不受限。</summary>
 internal sealed class ItemFailureCooldown {
     public static readonly TimeSpan Duration = TimeSpan.FromMinutes(5);
@@ -163,7 +210,7 @@ internal sealed class UniversalisStats {
     private DateTime windowStart;
 
     private int aggregatedRequests, overviewRequests, itemsRequested, failures;
-    private int hoverCacheHits, prefetchCacheHits, cooldownSkips, breakerOpens, multiModeSkips;
+    private int hoverCacheHits, prefetchCacheHits, cooldownSkips, breakerOpens, multiModeSkips, hubPublished, prefetchDeferrals;
     private readonly int[] sourceItems = new int[Enum.GetValues<FetchSource>().Length];
 
     public UniversalisStats(DateTime now) => windowStart = now;
@@ -180,11 +227,13 @@ internal sealed class UniversalisStats {
     public void CooldownSkip() => Interlocked.Increment(ref cooldownSkips);
     public void BreakerOpened() => Interlocked.Increment(ref breakerOpens);
     public void MultiModeSkip() => Interlocked.Increment(ref multiModeSkips);
+    public void HubPublished() => Interlocked.Increment(ref hubPublished);
+    public void PrefetchDeferred() => Interlocked.Increment(ref prefetchDeferrals);
     public void Queued(FetchSource source, int items) => Interlocked.Add(ref sourceItems[(int)source], items);
 
     /// <summary>滿一小時（或 <paramref name="force"/>）就回傳彙總行並歸零；否則回 null。</summary>
     public string? TryFlush(DateTime now, bool force = false) {
-        int agg, ov, items, fail, hoverHit, prefetchHit, cooldown, opens, multi;
+        int agg, ov, items, fail, hoverHit, prefetchHit, cooldown, opens, multi, published, deferred;
         int[] sources;
         TimeSpan elapsed;
         lock (flushGate) {
@@ -201,6 +250,8 @@ internal sealed class UniversalisStats {
             cooldown = Interlocked.Exchange(ref cooldownSkips, 0);
             opens = Interlocked.Exchange(ref breakerOpens, 0);
             multi = Interlocked.Exchange(ref multiModeSkips, 0);
+            published = Interlocked.Exchange(ref hubPublished, 0);
+            deferred = Interlocked.Exchange(ref prefetchDeferrals, 0);
             sources = new int[sourceItems.Length];
             for (var i = 0; i < sources.Length; i++)
                 sources[i] = Interlocked.Exchange(ref sourceItems[i], 0);
@@ -209,7 +260,7 @@ internal sealed class UniversalisStats {
         var anySource = false;
         foreach (var s in sources)
             anySource |= s != 0;
-        if (agg + ov + fail + hoverHit + prefetchHit + cooldown + opens + multi == 0 && !anySource)
+        if (agg + ov + fail + hoverHit + prefetchHit + cooldown + opens + multi + published + deferred == 0 && !anySource)
             return null;
 
         var sb = new StringBuilder("[PriceInsight] Universalis ");
@@ -218,6 +269,7 @@ internal sealed class UniversalisStats {
         sb.Append($"、觸發來源 登入 {sources[(int)FetchSource.Login]}／背包 {sources[(int)FetchSource.Inventory]}");
         sb.Append($"／鞍囊 {sources[(int)FetchSource.Saddlebag]}／僱員 {sources[(int)FetchSource.Retainer]}／滑鼠 {sources[(int)FetchSource.Hover]} 件");
         sb.Append($"、失敗 {fail}、失敗冷卻中略過 {cooldown} 件、連續失敗暫停 {opens} 次、因多角色模式跳過預取 {multi} 次");
+        sb.Append($"、發布到 TCToolbox {published} 批、因 Universalis 不穩延後預取 {deferred} 次");
         return sb.ToString();
     }
 }
