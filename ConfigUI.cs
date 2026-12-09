@@ -34,7 +34,7 @@ internal class ConfigUI(PriceInsightPlugin plugin) : IDisposable {
                 conf.Save();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Prefetch prices for all items in inventory, chocobo saddlebag and retainer when logging in.".Loc());
+                SetTooltip("Prefetch prices for all items in inventory, chocobo saddlebag and retainer when logging in.".Loc());
 
             ImGui.Indent();
             configValue = conf.SkipPrefetchDuringMultiMode;
@@ -43,7 +43,7 @@ internal class ConfigUI(PriceInsightPlugin plugin) : IDisposable {
                 conf.Save();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("AutoRetainer multi mode logs characters in and out many times an hour; prefetching on every one of those\nlogins mostly asks Universalis for prices nobody looks at. Hovering an item still looks up its price.\nHas no effect when AutoRetainer is not installed.".Loc());
+                SetTooltip("AutoRetainer multi mode logs characters in and out many times an hour; prefetching on every one of those\nlogins mostly asks Universalis for prices nobody looks at. Hovering an item still looks up its price.\nHas no effect when AutoRetainer is not installed.".Loc());
             ImGui.Unindent();
 
             configValue = conf.UseCurrentWorld;
@@ -53,7 +53,7 @@ internal class ConfigUI(PriceInsightPlugin plugin) : IDisposable {
                 plugin.ResetSession();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("The current world you're on will be considered your \"home world\".\nUseful if you're datacenter travelling and want to see prices there.".Loc());
+                SetTooltip("The current world you're on will be considered your \"home world\".\nUseful if you're datacenter travelling and want to see prices there.".Loc());
 
             ImGui.Separator();
             ImGui.PushID(0);
@@ -113,7 +113,7 @@ internal class ConfigUI(PriceInsightPlugin plugin) : IDisposable {
                 conf.Save();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Show the average sales per day based on sales of the last 4 days.".Loc());
+                SetTooltip("Show the average sales per day based on sales of the last 4 days.".Loc());
 
             selectValue = conf.ShowAverageSalePriceIn;
             if (ImGui.Combo("Show average sale price".Loc(), ref selectValue, ["Do not show".Loc(), "World".Loc(), "Datacenter".Loc(), "Region".Loc()])) {
@@ -121,7 +121,7 @@ internal class ConfigUI(PriceInsightPlugin plugin) : IDisposable {
                 conf.Save();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Show the average sale price based on sales of the last 4 days.".Loc());
+                SetTooltip("Show the average sale price based on sales of the last 4 days.".Loc());
 
             configValue = conf.ShowStackSalePrice;
             if (ImGui.Checkbox("Show stack sale price".Loc(), ref configValue)) {
@@ -129,7 +129,7 @@ internal class ConfigUI(PriceInsightPlugin plugin) : IDisposable {
                 conf.Save();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Show the price of the hovered stack if sold at the given unit price.".Loc());
+                SetTooltip("Show the price of the hovered stack if sold at the given unit price.".Loc());
             if (!plugin.Hooks.StackQuantityAvailable) {
                 ImGui.SameLine();
                 ImGui.TextDisabled("(unavailable until the plugin is updated for this game version)".Loc());
@@ -141,7 +141,7 @@ internal class ConfigUI(PriceInsightPlugin plugin) : IDisposable {
                 conf.Save();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Show when the price info was last refreshed.\nCan be turned off to reduce tooltip bloat.".Loc());
+                SetTooltip("Show when the price info was last refreshed.\nCan be turned off to reduce tooltip bloat.".Loc());
 
             configValue = conf.ShowDatacenterOnCrossWorlds;
             if (ImGui.Checkbox("Show datacenter for foreign worlds".Loc(), ref configValue)) {
@@ -149,7 +149,7 @@ internal class ConfigUI(PriceInsightPlugin plugin) : IDisposable {
                 conf.Save();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Show the datacenter for worlds from other datacenters when displaying prices for the entire region.\nCan be turned off to reduce tooltip bloat.".Loc());
+                SetTooltip("Show the datacenter for worlds from other datacenters when displaying prices for the entire region.\nCan be turned off to reduce tooltip bloat.".Loc());
 
             configValue = conf.ShowMarketbuddyListings;
             if (ImGui.Checkbox("Show live listings from Marketbuddy".Loc(), ref configValue)) {
@@ -157,7 +157,7 @@ internal class ConfigUI(PriceInsightPlugin plugin) : IDisposable {
                 conf.Save();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(
+                SetTooltip(
                     "Marketbuddy passively remembers the real listings it has seen on the market board for the world you are on (up to 1 hour).\nThose are real, world-local prices; Universalis is crowd-uploaded and can be days old.\nHas no effect when Marketbuddy is not installed."
                         .Loc());
 
@@ -167,7 +167,7 @@ internal class ConfigUI(PriceInsightPlugin plugin) : IDisposable {
                 conf.Save();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Adds a line with your home world's lowest listing and roughly how much you would receive after the market tax.\nYou can only sell on your own world. Uses the highest city tax the game last told you, otherwise 5%.".Loc());
+                SetTooltip("Adds a line with your home world's lowest listing and roughly how much you would receive after the market tax.\nYou can only sell on your own world. Uses the highest city tax the game last told you, otherwise 5%.".Loc());
 
             configValue = conf.ShowBothNqAndHq;
             if (ImGui.Checkbox("Always display NQ and HQ prices".Loc(), ref configValue)) {
@@ -175,7 +175,7 @@ internal class ConfigUI(PriceInsightPlugin plugin) : IDisposable {
                 conf.Save();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Show the prices for both NQ and HQ of an item.\nWhen turned off will only display price for the current quality (use Ctrl to switch between NQ and HQ).".Loc());
+                SetTooltip("Show the prices for both NQ and HQ of an item.\nWhen turned off will only display price for the current quality (use Ctrl to switch between NQ and HQ).".Loc());
 
             configValue = conf.ShowConvertedItemPrices;
             if (ImGui.Checkbox("Show prices for items after exchange".Loc(), ref configValue)) {
@@ -183,7 +183,7 @@ internal class ConfigUI(PriceInsightPlugin plugin) : IDisposable {
                 conf.Save();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("For items that can't be sold as-is but can be exchanged for a sellable item\n(e.g. Diadem Skybuilders' materials after inspection), show the market price of the item they become.\nThe tooltip says how many are needed for one.".Loc());
+                SetTooltip("For items that can't be sold as-is but can be exchanged for a sellable item\n(e.g. Diadem Skybuilders' materials after inspection), show the market price of the item they become.\nThe tooltip says how many are needed for one.".Loc());
         }
 
         ImGui.End();
@@ -191,6 +191,15 @@ internal class ConfigUI(PriceInsightPlugin plugin) : IDisposable {
 
     private static void TooltipRegion() {
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Include all datacenters available via datacenter traveling.".Loc());
+            SetTooltip("Include all datacenters available via datacenter traveling.".Loc());
+    }
+
+    // 與 ImGui.SetTooltip 同樣「後者蓋掉前者」，只多了依字級在 35 個字高處換行。
+    private static void SetTooltip(string text) {
+        ImGuiP.BeginTooltipEx(ImGuiTooltipFlags.OverridePreviousTooltip, ImGuiWindowFlags.None);
+        ImGui.PushTextWrapPos(ImGui.GetFontSize() * 35f);
+        ImGui.TextUnformatted(text);
+        ImGui.PopTextWrapPos();
+        ImGui.EndTooltip();
     }
 }
