@@ -1,11 +1,41 @@
-# FFXIV Price Insight
+# Price Insight
 
-A price insight plugin for FFXIV Quick Launcher / Dalamud using the [Universalis API](https://universalis.app/)
+[PriceInsight](https://github.com/Kouzukii/ffxiv-priceinsight) 的台服移植版。滑鼠移到道具上時，在提示框下方顯示市場佈告板的 NQ／HQ 價格資訊，資料來自 [Universalis](https://universalis.app/) API。指令 `/priceinsight` 開啟設定視窗。
 
-Whenever you mouseover an item, it will show you the NQ/HQ marketboard prices at the bottom as well as the most recent purchase.
+## 主要功能
 
-![preview](images/image1.png)
+- **即時價格提示**：顯示最低售價、可選擇同時顯示 NQ 與 HQ。
+- **顯示範圍**：可選擇顯示大區、資料中心、伺服器，跨伺服器查詢時可標示所屬資料中心。
+- **最近成交**：可顯示最近一筆購買紀錄，並選擇顯示其大區／伺服器。
+- **銷售統計**：可顯示每日銷售速度、平均售價，範圍可選當前伺服器／資料中心／大區。
+- **整組購買價**：可額外顯示整組（滿疊）售價。
+- **資料時效**：顯示資料的取得時間。
+- **板上實價**：裝了 Marketbuddy 時，另外列出它在市場佈告板上記下的本世界真實掛單（最多保留 1 小時；預設開，可關）。
+- **扣稅後實拿**：多一行「本服最低價 → 扣稅後約拿多少」，稅率用遊戲最近一次告訴你的各城最高值，還沒收到時用 5%（「顯示扣稅後實拿金額」，預設開）。
+- **交換後的價格**：本身不能上市場、但能換成可出售道具的物品（例如雲冠群島重建用素材經過道具檢驗），改顯示換成的那個道具的價格，並註明幾個換 1 個（「顯示可交換道具換成的道具價格」，預設關）。
+- **效能選項**：可預先抓取背包道具的價格、可設定用當前所在伺服器查詢、可設定按住 Alt 手動重新整理。
 
-## Installation
+## 台服版的修改
 
-Available for install via [Dalamud](https://github.com/goatcorp/FFXIVQuickLauncher)'s built-in plugin installer.
+- 新增「板上實價」：顯示 Marketbuddy 記下的本世界真實掛單。
+- 不再對已停用的世界查價：第一次需要 v3 備援時先問 Universalis 目前服務哪些世界，問不到才逐一試；Universalis 拒絕的世界每次連線只提示一次。
+- 自己在遊戲內市場佈告板看到的掛單與成交紀錄，比 Universalis 新的話直接蓋上本服那一列；Universalis 查不到但看過佈告板的道具，也先用佈告板的資料顯示。
+- Universalis 連續 5 次請求失敗就暫停查價 5 分鐘（已快取的價格照常顯示）；單一道具查詢失敗後 5 分鐘內不自動重查，按 Alt 可以立刻重試。
+- 裝了 TCToolbox 時，查到的行情交給 TCToolbox 共用給其他插件；TCToolbox 回報 Universalis 不穩時，背包／鞍囊／僱員的預先查價先延後（滑鼠移到道具與 Alt 重整照常查）。沒裝 TCToolbox 時行為不變。
+- 裝了 TCToolbox 時，向 Universalis 查價前先用其他插件剛查過同一個世界、照本插件自己的規則還算新的價格（有價 90 分鐘、沒人掛售 10 分鐘，都從那份資料實際取得的時間算起），整批都有就不送請求；按 Alt 重整一律重新查（「先用其他插件剛查過的價格」，預設開，可關）。
+- AutoRetainer 多角色模式開著時不預先擷取價格，滑鼠移到道具上照常查（預設開，可關）；登出後保留查過的價格，不必每次登入重查。
+- 開著「以目前所在的世界作為本服」時，跨到別的世界會改查那個世界的價格，不再整次登入都查登入當下的世界。
+- 遊戲改版後某條特徵碼對不上時，插件照常載入、價格照常顯示，只停用對應的那一項（整組售價，或提示框超出畫面時自動上移）。
+- 介面繁體中文化。
+
+## 安裝
+
+`/xlsettings` 開「Dalamud 設定」→「試驗性功能」→「第三方插件倉庫」，加入 `https://raw.githubusercontent.com/ffxiv-tc-port/DalamudPluginsTC/main/repo.json` 並啟用、儲存，再到「插件管理員」（`/xlplugins`）安裝；同一個插件只裝這裡的版本，不要同時裝上游版。
+
+## 需要搭配的插件
+
+- 選用：Marketbuddy（板上實價）、AutoRetainer（多角色模式開著時不預先擷取價格）、TCToolbox（共用查到的行情、Universalis 不穩時延後預先查價）
+
+原作者：[Kouzukii](https://github.com/Kouzukii/ffxiv-priceinsight)
+
+授權：MIT（見 LICENSE）
